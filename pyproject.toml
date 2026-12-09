@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vulnfind"
-version = "3.0.0"
-description = "Zero-dependency security scanner for code, websites, container images and cloud: CVEs with exploit intel and reachability, cross-file data-flow analysis, secrets, IaC and DAST."
+version = "3.1.0"
+description = "Security scanner for code, websites, container images, cloud and malware: CVEs with exploit intel and reachability, cross-file data-flow analysis, secrets, IaC, DAST, and container-sandboxed pentest and behaviour analysis."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
-keywords = ["security", "cve", "sast", "dast", "secrets", "sbom", "osv", "scanner", "web"]
+keywords = ["security", "cve", "sast", "dast", "secrets", "sbom", "osv", "scanner", "web", "pentest", "malware", "sandbox", "dynamic-analysis"]
 classifiers = [
   "Environment :: Console",
   "Programming Language :: Python :: 3",

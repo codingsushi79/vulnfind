@@ -2,7 +2,7 @@
 
 [github.com/codingsushi79/vulnfind](https://github.com/codingsushi79/vulnfind)
 
-A zero-dependency security scanner for **code, websites, container images and cloud accounts**, with ranked results that tell you what to fix first.
+A security scanner for **code, websites, container images, cloud accounts — and running software and malware**, with ranked results that tell you what to fix first. The static core needs no third-party packages; the dynamic features (`pentest`, `detonate`) use Docker or Podman.
 
 ```bash
 vulnfind ~/code/my-app                 # your code
@@ -10,6 +10,8 @@ vulnfind github.com/owner/repo         # someone's repo, by URL (shallow clone, 
 vulnfind https://my-site.com           # a website you own
 vulnfind image my-app:latest           # a container image
 vulnfind k8s · vulnfind cloud aws      # a live cluster / cloud account (read-only)
+vulnfind pentest ./my-app              # build & run it in a sandbox, then probe it
+vulnfind detonate suspicious.bin       # analyse what an unknown file does
 ```
 
 Python 3.8+. The core needs no third-party packages; the optional AI explanations use the official `anthropic` SDK.
@@ -43,6 +45,15 @@ TLS and certificates, security headers, cookies, CORS, debug pages, ~50 exposed-
 | `vulnfind cloud aws` | Root MFA and keys, IAM users without MFA, old access keys, public S3 (policy, ACL, Block Public Access), security groups exposing admin/database ports, public or unencrypted RDS, IMDSv1, missing CloudTrail. Uses your `aws` CLI. |
 | `vulnfind cloud gcp` | Firewall rules, public IAM bindings, primitive roles on service accounts, public buckets, Cloud SQL exposure and SSL. Uses your `gcloud` CLI. |
 | `vulnfind tfplan plan.json` | The same Terraform checks on the planned changes (`terraform show -json plan.out`); folder scans pick plan files up automatically. |
+
+### Dynamic analysis in a sandbox (see [Pentest & malware analysis](#pentest--malware-analysis))
+
+| Command | What it does |
+|---|---|
+| `vulnfind pentest <folder\|archive>` | Builds the target (your Dockerfile or a generated one), runs it in a **hardened, isolated container**, and probes the running app: static scan of the source + active DAST (reflected XSS / SQL errors / open redirect) + runtime observation (outbound connections, root user, secrets in the environment, debug mode). Accepts a source folder or a packaged `.zip`/`.tar`. |
+| `vulnfind detonate <file> [--run]` | **Defensive malware analysis.** Static triage always: file type, hashes, entropy/packing, strings, extracted IOCs, and capability signatures (persistence, process injection, anti-analysis, ransomware, credential theft…) mapped to behaviour. With `--run`, executes the sample in a **no-network, read-only, capability-dropped** container and reports the processes, file writes, network attempts and persistence it observed. |
+
+Both run only on targets you are authorised to test, and both only **observe and report** — vulnfind has no path to generate exploits or malware ([SAFETY.md](SAFETY.md)).
 
 Every finding gets a **priority score (0–100)** combining severity, exploitation evidence, reachability (imported? function called? reachable without login?), confidence and context. Every report opens with **"Fix these first"**.
 
@@ -101,6 +112,53 @@ What it's careful about:
 - **Narrow `--active` mode.** It sends harmless markers to GET parameters the crawl already found, never submits POST forms, and stops at a budget.
 - **Version-based server CVEs.** Matched from the advertised version, never by sending exploits. Distro builds that may carry backported fixes are marked medium confidence.
 
+## Pentest & malware analysis
+
+Two dynamic features run the target inside a throwaway, hardened container (needs Docker or Podman). Both **only observe and report** — vulnfind has no code path that generates exploits or malware, and the one generative feature (`vulnfind ai`) is constrained to defensive fixes. See [SAFETY.md](SAFETY.md) for the full posture.
+
+### `vulnfind pentest` — run your app and probe it
+
+**Only pentest software you own or are authorised to test.**
+
+```bash
+vulnfind pentest ./my-app                     # Dockerfile, or an auto-detected node/python/go/php/static runtime
+vulnfind pentest ./my-app --port 3000         # app listens on container port 3000
+vulnfind pentest release.zip                   # a packaged/compiled archive (extracted safely, no zip-slip)
+vulnfind pentest ./api --no-active -o out.sarif
+```
+
+It (1) statically scans the source, (2) builds an image, (3) runs it with every capability
+dropped, `no-new-privileges`, CPU/memory/PID limits, published only on `127.0.0.1`, and
+auto-removed afterwards, (4) runs the same active DAST as `vulnfind web --active` against the
+live instance, and (5) observes runtime behaviour — outbound connection attempts, whether the
+app runs as root, secret-looking environment variables, and debug/development mode. It sends
+only the web scanner's harmless markers, never destructive requests.
+
+### `vulnfind detonate` — see what an unknown file does
+
+**Defensive malware analysis. Handle only samples you are authorised to, on an isolated host.**
+
+```bash
+vulnfind detonate suspicious.bin               # static triage only — never executes
+vulnfind detonate sample.elf --run --timeout 30   # also observe behaviour in the sandbox
+vulnfind detonate dropper.js --run -f json -o behaviour.json
+```
+
+- **Static triage (always, no execution):** file type, MD5/SHA-1/SHA-256 (for VirusTotal /
+  threat-intel), entropy (packing), strings, extracted IOCs (URLs, IPs, domains, `.onion`,
+  BTC/XMR addresses), and capability signatures — `curl`-to-shell loaders, reverse shells, process
+  injection, cron/systemd/registry persistence, anti-analysis, ransomware, keyloggers,
+  credential theft, encoded PowerShell, defense-disabling, wipers — each mapped to a
+  MITRE-style tactic.
+- **`--run` (opt-in):** executes the sample in a container with **no network**, a **read-only
+  root filesystem**, every capability dropped, a non-root user and a hard timeout; traces its
+  syscalls; and reports the processes it spawned, files it wrote, network it *tried* to reach
+  (blocked by the sandbox — the destination is the intel), and persistence it attempted. The
+  first `--run` builds a small analysis image once and caches it.
+
+A container is strong isolation, not a hardware boundary — for high-risk samples use a
+disposable VM or air-gapped host.
+
 ## Automation
 
 | Need | Command |
@@ -144,6 +202,7 @@ Noise control is built in:
 - **Folder scans:** package names and versions go to OSV.dev and deps.dev, CVE IDs to FIRST (EPSS), and the CISA KEV feed is downloaded. Source code never leaves your machine.
 - **Website scans:** requests go to the target. Library and server versions go to OSV and NVD (set `NVD_API_KEY` for faster lookups), DNS lookups to `cloudflare-dns.com`, and the domain to crt.sh / CertSpotter for `subdomains`.
 - **Image, k8s and cloud:** these use your local Docker, kubectl, aws and gcloud tools, read-only. vulnfind never handles cloud credentials itself.
+- **Pentest & detonate:** entirely local. The target/sample runs in a local container and nothing about it is sent anywhere; `detonate --run` uses no network at all.
 - **`vulnfind ai`:** sends findings and nearby source to the Claude API, only when you run it.
 - **History:** a one-line summary per scan (counts and grade, no findings) in `~/.local/share/vulnfind` (`--no-record` or `VULNFIND_NO_HISTORY=1` turns it off).
 - **Turning it off:** `--offline` disables third-party lookups.
@@ -153,12 +212,13 @@ Noise control is built in:
 - **Code:** data-flow analysis covers Python across files, and JS, Go and PHP within a file. The JS/Go/PHP engines read code line by line, so unusual code shapes can be missed.
 - **Web:** a fast baseline, not a penetration test. It doesn't fuzz POST forms or find business-logic flaws, and server CVEs need a visible version banner.
 - **Images:** Go binaries built with `(devel)` main modules can't be version-matched, and RHEL/UBI OS packages are inventoried but not CVE-checked (OSV has no feed).
+- **Pentest & detonate:** need Docker or Podman. `pentest` needs the app to expose an HTTP port (pass `--port`); it isn't a full manual pentest and won't find business-logic flaws. `detonate --run` traces Linux syscalls, so a Windows/macOS or wrong-arch binary runs with little to observe — static triage still applies. A container is strong isolation but not a VM; detonate the riskiest samples on a disposable host.
 - **Tested against recorded output:** the AWS/GCP/kubectl audits (no live accounts were available while building them), Playwright rendering (not installed here) and the AI command (exercised with a stub SDK).
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests     # 152 tests, no dependencies (web tests use a local fixture site)
+python3 -m unittest discover -s tests     # 173 tests, no dependencies (web/sandbox tests use fixtures & a fake container runner)
 python3 -m vulnfind bench                 # precision / recall on the labelled corpus
 python3 tests/web_fixture.py 8090         # a deliberately vulnerable local website to scan
 ```

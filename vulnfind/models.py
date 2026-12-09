@@ -54,6 +54,8 @@ CATEGORIES = {
     "file": "Sensitive files",
     "license": "License compliance",
     "web": "Website",
+    "sandbox": "Runtime behaviour (sandbox)",
+    "behavior": "Malware analysis",
 }
 
 

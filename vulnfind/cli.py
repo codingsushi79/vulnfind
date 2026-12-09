@@ -17,7 +17,7 @@ from .progress import Progress
 from .reporters import FORMATTERS, format_for_path
 from .reporters.terminal import SEV_TEXT, Style, render, render_multi, use_color
 
-COMMANDS = ("scan", "web", "ai", "triage", "bench", "trend", "subdomains", "monitor", "image", "k8s", "cloud", "tfplan", "routes", "update", "sbom", "rules", "explain", "init", "hook", "ci", "compare", "watch", "fix", "cache")
+COMMANDS = ("scan", "web", "ai", "triage", "bench", "trend", "subdomains", "monitor", "image", "k8s", "cloud", "tfplan", "pentest", "detonate", "routes", "update", "sbom", "rules", "explain", "init", "hook", "ci", "compare", "watch", "fix", "cache")
 FORMATS = ["table", "json", "sarif", "markdown", "html", "sbom", "github", "junit", "csv"]
 
 EPILOG = """examples:
@@ -124,6 +124,41 @@ examples:
   vulnfind web https://staging.example.com --active -o report.html
   vulnfind web https://app.example.com -H "Authorization: Bearer $TOKEN" --max-pages 80
   vulnfind web https://example.com --fail-on high --quiet-ok --notify https://hooks.slack.com/...
+"""
+
+PENTEST_EPILOG = """Dynamic analysis of software you are AUTHORISED to test (your own app, or with written permission).
+
+What it does:
+  1. static scan of the source (the normal engine), when you give a folder
+  2. builds a container (your Dockerfile, or a generated one for node/python/go/php/static)
+  3. runs it hardened & isolated: all capabilities dropped, no-new-privileges, CPU/memory/PID limits,
+     published only on 127.0.0.1, auto-removed afterwards
+  4. active DAST against the running instance (reflected XSS / SQL errors / open redirect - harmless markers)
+  5. observes runtime: outbound connection attempts, root user, secrets in the environment, debug mode
+
+It never sends destructive requests and never generates attack payloads. Needs Docker or Podman.
+
+examples:
+  vulnfind pentest ./my-app                       # folder with a Dockerfile (or auto-detected runtime)
+  vulnfind pentest ./my-app --port 3000           # app listens on container port 3000
+  vulnfind pentest build.zip                       # a compiled/packaged archive
+  vulnfind pentest ./api --no-active -o report.sarif
+"""
+
+DETONATE_EPILOG = """Defensive malware analysis - OBSERVE AND REPORT ONLY. Handle only samples you are authorised to,
+on an isolated host. vulnfind cannot and will not produce malware or weaponize a sample.
+
+Static triage (always, never executes): file type, hashes (for VirusTotal/threat-intel), entropy/packing,
+  strings, extracted IOCs (URLs, IPs, domains, onion & crypto addresses), and capability signatures
+  (persistence, process injection, anti-analysis, ransomware, credential theft…) mapped to behaviour.
+--run (opt-in): EXECUTES the sample in a throwaway container with NO network, a read-only root filesystem,
+  every capability dropped and a hard timeout, traces its syscalls, and reports the processes it spawned,
+  files it wrote, network it tried to reach, and persistence it attempted.
+
+examples:
+  vulnfind detonate suspicious.bin                 # static triage only (safe, no execution)
+  vulnfind detonate sample.elf --run --timeout 30  # also observe behaviour in the sandbox
+  vulnfind detonate dropper.js --run -f json -o behaviour.json
 """
 
 
@@ -324,6 +359,24 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--json", action="store_true")
     rt.add_argument("--unauthenticated", action="store_true", help="only routes without an auth guard")
     rt.add_argument("--no-color", dest="color", action="store_false", default=None)
+
+    pt = sub.add_parser("pentest", help="build & run an app in a hardened container and probe it (static + active DAST + runtime)",
+                        epilog=PENTEST_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    pt.add_argument("target", help="a source folder (with or without a Dockerfile) or a .zip/.tar archive")
+    pt.add_argument("--port", type=int, default=8000, help="port the app listens on inside the container (default 8000)")
+    pt.add_argument("--no-active", dest="active", action="store_false", help="skip active DAST probes (passive only)")
+    pt.add_argument("--no-static", dest="static", action="store_false", help="skip the static source scan")
+    pt.add_argument("--max-pages", type=int, default=30, help="crawl at most N pages")
+    pt.add_argument("--build-timeout", type=int, default=900, metavar="SEC")
+    pt.add_argument("-e", "--env", action="append", default=[], metavar="K=V", help="environment variable for the container (repeatable)")
+    _add_output_args(pt)
+
+    dt = sub.add_parser("detonate", help="analyse a suspicious file: static triage, and with --run observe its behaviour in a sandbox",
+                        epilog=DETONATE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    dt.add_argument("file", help="the sample to analyse (handle only samples you are authorised to)")
+    dt.add_argument("--run", action="store_true", help="EXECUTE the sample in a no-network, read-only, locked-down container and trace it")
+    dt.add_argument("--timeout", type=int, default=20, metavar="SEC", help="how long to let the sample run (default 20s)")
+    _add_output_args(dt)
 
     up = sub.add_parser("update", help="upgrade vulnfind itself")
     up.add_argument("--check", action="store_true", help="only report whether an update is available")
@@ -949,6 +1002,64 @@ def cmd_image(args: argparse.Namespace) -> int:
     return _finish(results, args, o, fail_on)
 
 
+def cmd_pentest(args: argparse.Namespace) -> int:
+    from .pentest import pentest, PentestOptions
+    from .sandbox import SandboxUnavailable
+    try:
+        fail_on = None if args.fail_on.lower() == "none" else _parse_sev(args.fail_on, "--fail-on")
+        min_sev = _parse_sev(args.min_severity, "--min-severity")
+    except ValueError as e:
+        return _err(str(e))
+    env = {}
+    for item in args.env:
+        if "=" not in item:
+            return _err(f"--env expects K=V, got {item!r}")
+        k, v = item.split("=", 1)
+        env[k] = v
+    progress = Progress(enabled=not (args.no_progress or args.quiet), color=args.color is not False)
+    opts = PentestOptions(port=args.port, active=args.active, static=args.static, max_pages=args.max_pages,
+                          build_timeout=args.build_timeout, offline=args.offline, env=env, progress=progress)
+    try:
+        result = pentest(args.target, opts)
+    except SandboxUnavailable as e:
+        progress.close()
+        return _err(str(e))
+    except (ValueError, OSError) as e:
+        progress.close()
+        return _err(str(e))
+    progress.close()
+    result.below_threshold = sum(1 for f in result.findings if f.severity < min_sev)
+    result.findings = [f for f in result.findings if f.severity >= min_sev]
+    o = {"format": args.format, "limit": args.limit, "output": args.output, "notify": args.notify, "notify_always": args.notify_always}
+    return _finish([result], args, o, fail_on)
+
+
+def cmd_detonate(args: argparse.Namespace) -> int:
+    from .detonate import detonate
+    from .sandbox import SandboxUnavailable
+    try:
+        fail_on = None if args.fail_on.lower() == "none" else _parse_sev(args.fail_on, "--fail-on")
+        min_sev = _parse_sev(args.min_severity, "--min-severity")
+    except ValueError as e:
+        return _err(str(e))
+    progress = Progress(enabled=not (args.no_progress or args.quiet), color=args.color is not False)
+    if args.run and not (args.no_progress or args.quiet):
+        print("  ⚠ --run EXECUTES the sample inside an isolated no-network container. "
+              "Only do this on a host where that is acceptable.", file=sys.stderr)
+    try:
+        result = detonate(args.file, run=args.run, timeout=args.timeout, progress=progress)
+    except (ValueError, OSError, SandboxUnavailable) as e:
+        progress.close()
+        return _err(str(e))
+    progress.close()
+    result.below_threshold = sum(1 for f in result.findings if f.severity < min_sev)
+    result.findings = [f for f in result.findings if f.severity >= min_sev]
+    # detonation history isn't a project trend; don't record it
+    args.no_record = True
+    o = {"format": args.format, "limit": args.limit, "output": args.output, "notify": args.notify, "notify_always": args.notify_always}
+    return _finish([result], args, o, fail_on)
+
+
 def _run_infra(args: argparse.Namespace, label: str, fn) -> int:
     try:
         fail_on = None if args.fail_on.lower() == "none" else _parse_sev(args.fail_on, "--fail-on")
@@ -1323,7 +1434,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         argv.insert(0, "scan")
     args = build_parser().parse_args(argv)
     handlers = {"scan": cmd_scan, "web": cmd_web, "ai": cmd_ai, "triage": cmd_triage, "bench": cmd_bench, "trend": cmd_trend, "subdomains": cmd_subdomains, "monitor": cmd_monitor, "image": cmd_image, "k8s": cmd_k8s, "cloud": cmd_cloud, "tfplan": cmd_tfplan,
-                "routes": cmd_routes, "update": cmd_update, "sbom": cmd_sbom, "rules": cmd_rules, "explain": cmd_explain, "init": cmd_init,
+                "pentest": cmd_pentest, "detonate": cmd_detonate, "routes": cmd_routes, "update": cmd_update, "sbom": cmd_sbom, "rules": cmd_rules, "explain": cmd_explain, "init": cmd_init,
                 "hook": cmd_hook, "ci": cmd_ci, "compare": cmd_compare, "watch": cmd_watch, "fix": cmd_fix, "cache": cmd_cache}
     try:
         return handlers[args.command](args)

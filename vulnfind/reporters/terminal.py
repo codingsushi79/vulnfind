@@ -293,7 +293,7 @@ def render(result: ScanResult, out: TextIO = sys.stdout, color: bool = None, ver
                     w(st(wrap.fill(f.description), "grey") + "\n")
                     for r in f.references[:3]:
                         w("      " + st(r, "under", "blue") + "\n")
-                elif f.category in ("file", "config", "web", "license") and f.description:
+                elif f.category in ("file", "config", "web", "license", "sandbox", "behavior") and f.description:
                     w(st(wrap.fill(f.description), "grey") + "\n")
                 if f.fix:
                     w(_fix_line(st, f.fix, width))

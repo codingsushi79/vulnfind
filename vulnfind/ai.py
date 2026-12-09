@@ -12,11 +12,14 @@ import os
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from .models import Finding
+from . import safety
 
 MODEL = "claude-opus-5-5"
 CONTEXT_LINES = 30
 
-SYSTEM = """You are a senior application security engineer reviewing findings from an automated scanner (vulnfind) \
+SYSTEM = safety.CHARTER + """
+
+You are a senior application security engineer reviewing findings from an automated scanner (vulnfind) \
 in the user's own codebase. For each finding you get the scanner's output and the relevant source code.
 
 Answer in Markdown with exactly these sections:
@@ -121,4 +124,5 @@ def explain(findings: List[Finding], root: str, model: str = MODEL, effort: str 
         text = "".join(b.text for b in message.content if b.type == "text").strip()
         if message.stop_reason == "max_tokens":
             text += "\n\n_(answer truncated at the output limit)_"
+        text, _withheld = safety.screen_output(text)  # backstop: never emit a weaponized payload
         yield f, text or "_(empty response)_"

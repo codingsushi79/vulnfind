@@ -313,12 +313,13 @@ _SENSITIVE_READS = ("/etc/shadow", "/etc/passwd", "id_rsa", ".aws/credentials")
 
 def dynamic_findings(behaviour: Dict[str, List[str]]) -> List[Finding]:
     out: List[Finding] = []
-    if behaviour.get("exec"):
-        children = [e for e in behaviour["exec"][1:]] or behaviour["exec"]
-        if children:
-            out.append(_F("MAL-RUN-SPAWN", f"Spawned {len(children)} child process(es) at runtime", S.MEDIUM,
-                          "Processes executed:\n  " + "\n  ".join(behaviour["exec"][:20]),
-                          extra={"processes": behaviour["exec"]}, loc="runtime"))
+    # The first execve is always our own launcher (sh / python3 / the sample itself);
+    # only entries after it are processes the sample actually spawned.
+    children = behaviour.get("exec", [])[1:]
+    if children:
+        out.append(_F("MAL-RUN-SPAWN", f"Spawned {len(children)} child process(es) at runtime", S.MEDIUM,
+                      "Processes executed:\n  " + "\n  ".join(children[:20]),
+                      extra={"processes": children}, loc="runtime"))
     for w in behaviour.get("write", []):
         wl = w.lower()
         if any(pp in wl for pp in _PERSIST_PATHS):
@@ -379,7 +380,15 @@ def detonate(path: str, *, run: bool = False, timeout: int = 20, sandbox: Option
             if "strace: " in trace and "exec" not in trace and rc != 0 and not trace.strip():
                 result.warnings.append("dynamic tracing produced no output; the sample may target a different OS/arch.")
             behaviour = parse_strace(trace)
-            result.findings += dynamic_findings(behaviour)
+            dyn = dynamic_findings(behaviour)
+            result.findings += dyn
+            if not dyn:
+                result.findings.append(_F(
+                    "MAL-RUN-INERT", "No observable behaviour during the sandbox run", S.INFO,
+                    f"The sample ran for up to {timeout}s under syscall tracing and did not spawn child processes, "
+                    "write files, attempt network connections, or trigger other traced behaviour. It may be inert, "
+                    "need arguments or a specific OS/arch, or be detecting the sandbox. The static indicators above still apply.",
+                    loc="runtime"))
             progress.done("Detonation complete")
         except SandboxUnavailable as e:
             result.warnings.append(f"dynamic analysis skipped: {e}")
